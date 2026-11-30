@@ -13,11 +13,11 @@ use arrow_array::builder::{
 use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_data::ArrayDataBuilder;
 use arrow_schema::{ArrowError, DataType, Field};
 use regex::Regex;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 /// Return BooleanArray indicating which strings in an array match an array of
@@ -63,7 +63,7 @@ where
     &'a S2: StringArrayType<'a>,
     &'a S3: StringArrayType<'a>,
 {
-    if array.len() != regex_array.len() {
+    if array.len() != regex_array.len() || flags_array.is_some_and(|f| f.len() != array.len()) {
         return Err(ArrowError::ComputeError(
             "Cannot perform comparison operation on arrays of different length".to_string(),
         ));
@@ -71,68 +71,59 @@ where
 
     let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
 
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
+    let result = match flags_array {
+        Some(flags) => is_match_impl(array, regex_array, flags.iter())?,
+        None => is_match_impl(array, regex_array, std::iter::repeat(None))?,
+    };
+
+    Ok(BooleanArray::new(result, nulls))
+}
+
+/// Evaluates [`regexp_is_match`], compiling each distinct `(pattern, flags)` pair once.
+///
+/// The cache is keyed on the borrowed input strings, so rows that reuse a pattern
+/// do not allocate.
+fn is_match_impl<'a, S1, S2>(
+    array: &'a S1,
+    regex_array: &'a S2,
+    flags: impl Iterator<Item = Option<&'a str>>,
+) -> Result<BooleanBuffer, ArrowError>
+where
+    &'a S1: StringArrayType<'a>,
+    &'a S2: StringArrayType<'a>,
+{
+    let mut patterns: HashMap<(&str, Option<&str>), Regex> = HashMap::new();
     let mut result = BooleanBufferBuilder::new(array.len());
 
-    let complete_pattern = match flags_array {
-        Some(flags) => Box::new(
-            regex_array
-                .iter()
-                .zip(flags.iter())
-                .map(|(pattern, flags)| {
-                    pattern.map(|pattern| match flags {
-                        Some(flag) => format!("(?{flag}){pattern}"),
-                        None => pattern.to_string(),
-                    })
-                }),
-        ) as Box<dyn Iterator<Item = Option<String>>>,
-        None => Box::new(
-            regex_array
-                .iter()
-                .map(|pattern| pattern.map(|pattern| pattern.to_string())),
-        ),
-    };
-
-    array
-        .iter()
-        .zip(complete_pattern)
-        .map(|(value, pattern)| {
-            match (value, pattern) {
-                // Required for Postgres compatibility:
-                // SELECT 'foobarbequebaz' ~ ''); = true
-                (Some(_), Some(pattern)) if pattern == *"" => {
-                    result.append(true);
-                }
-                (Some(value), Some(pattern)) => {
-                    let existing_pattern = patterns.get(&pattern);
-                    let re = match existing_pattern {
-                        Some(re) => re,
-                        None => {
-                            let re = Regex::new(pattern.as_str()).map_err(|e| {
-                                ArrowError::ComputeError(format!(
-                                    "Regular expression did not compile: {e:?}"
-                                ))
-                            })?;
-                            patterns.entry(pattern).or_insert(re)
+    for ((value, pattern), flag) in array.iter().zip(regex_array.iter()).zip(flags) {
+        let is_match = match (value, pattern) {
+            // Required for Postgres compatibility:
+            // SELECT 'foobarbequebaz' ~ ''); = true
+            (Some(_), Some("")) if flag.is_none() => true,
+            (Some(value), Some(pattern)) => {
+                let re = match patterns.entry((pattern, flag)) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let re = match flag {
+                            Some(flag) => Regex::new(&format!("(?{flag}){pattern}")),
+                            None => Regex::new(pattern),
                         }
-                    };
-                    result.append(re.is_match(value));
-                }
-                _ => result.append(false),
+                        .map_err(|e| {
+                            ArrowError::ComputeError(format!(
+                                "Regular expression did not compile: {e:?}"
+                            ))
+                        })?;
+                        e.insert(re)
+                    }
+                };
+                re.is_match(value)
             }
-            Ok(())
-        })
-        .collect::<Result<Vec<()>, ArrowError>>()?;
+            _ => false,
+        };
+        result.append(is_match);
+    }
 
-    let data = unsafe {
-        ArrayDataBuilder::new(DataType::Boolean)
-            .len(array.len())
-            .buffers(vec![result.into()])
-            .nulls(nulls)
-            .build_unchecked()
-    };
-
-    Ok(BooleanArray::from(data))
+    Ok(result.finish())
 }
 
 /// Return BooleanArray indicating which strings in an array match a single regular expression.
@@ -1064,4 +1055,103 @@ mod tests {
         regexp_is_match_scalar::<StringViewArray>,
         [true, true, false, false]
     );
+
+    #[test]
+    fn test_regexp_is_match_repeated_patterns_and_flags() {
+        let values = vec![
+            Some("arrow"),
+            Some("ARROW"),
+            Some("arrow"),
+            Some("ARROW"),
+            None,
+            Some("ARROW"),
+            Some("arrow"),
+            Some("arrow"),
+        ];
+        let patterns = vec![
+            Some("^ar"),
+            Some("^ar"),
+            Some("^ar"),
+            Some("^ar"),
+            Some("^ar"),
+            None,
+            Some(""),
+            Some(""),
+        ];
+        let flags = vec![
+            None,
+            None,
+            Some("i"),
+            Some("i"),
+            Some("i"),
+            Some("i"),
+            None,
+            Some("i"),
+        ];
+        let expected = BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(true),
+            None,
+            None,
+            Some(true),
+            Some(true),
+        ]);
+
+        let res = regexp_is_match(
+            &StringArray::from(values.clone()),
+            &StringArray::from(patterns.clone()),
+            Some(&StringArray::from(flags.clone())),
+        )
+        .unwrap();
+        assert_eq!(res, expected);
+
+        let res = regexp_is_match(
+            &LargeStringArray::from(values.clone()),
+            &StringViewArray::from(patterns.clone()),
+            Some(&StringViewArray::from(flags)),
+        )
+        .unwrap();
+        assert_eq!(res, expected);
+
+        // without flags, "^ar" is compiled once and reused for every row
+        let res = regexp_is_match::<_, _, StringArray>(
+            &StringViewArray::from(values),
+            &LargeStringArray::from(patterns),
+            None,
+        )
+        .unwrap();
+        let expected = BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+            None,
+            Some(true),
+            Some(true),
+        ]);
+        assert_eq!(res, expected);
+    }
+
+    #[test]
+    fn test_regexp_is_match_errors() {
+        let values = StringArray::from(vec!["arrow", "arrow"]);
+        let patterns = StringArray::from(vec!["^ar", "(unclosed"]);
+        let err = regexp_is_match::<_, _, StringArray>(&values, &patterns, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Regular expression did not compile"),
+            "{err}"
+        );
+
+        let patterns = StringArray::from(vec!["^ar", "^ar"]);
+        let flags = StringArray::from(vec!["i"]);
+        let err = regexp_is_match(&values, &patterns, Some(&flags)).unwrap_err();
+        assert!(
+            err.to_string().contains("arrays of different length"),
+            "{err}"
+        );
+    }
 }
