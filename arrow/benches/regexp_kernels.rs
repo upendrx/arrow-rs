@@ -52,6 +52,42 @@ fn bench_scalar_captures(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_array_is_match(c: &mut Criterion) {
+    let size = 65536;
+    let values = StringArray::from_iter_values((0..size).map(|i| format!("value-{}", i % 16)));
+    // a single pattern repeated on every row, as produced by a constant expression
+    let patterns = StringArray::from(vec![r"^value-1[0-5]$"; size]);
+    let flags = StringArray::from(vec!["i"; size]);
+
+    let mut group = c.benchmark_group("regexp_is_match");
+    group.throughput(Throughput::Elements(size as u64));
+    group.bench_function("repeated_pattern", |b| {
+        b.iter(|| {
+            hint::black_box(
+                regexp_is_match::<StringArray, StringArray, StringArray>(
+                    hint::black_box(&values),
+                    hint::black_box(&patterns),
+                    None,
+                )
+                .unwrap(),
+            )
+        })
+    });
+    group.bench_function("repeated_pattern_with_flags", |b| {
+        b.iter(|| {
+            hint::black_box(
+                regexp_is_match(
+                    hint::black_box(&values),
+                    hint::black_box(&patterns),
+                    Some(hint::black_box(&flags)),
+                )
+                .unwrap(),
+            )
+        })
+    });
+    group.finish();
+}
+
 fn add_benchmark(c: &mut Criterion) {
     let size = 65536;
     let val_len = 1000;
@@ -70,5 +106,10 @@ fn add_benchmark(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, add_benchmark, bench_scalar_captures);
+criterion_group!(
+    benches,
+    add_benchmark,
+    bench_scalar_captures,
+    bench_array_is_match
+);
 criterion_main!(benches);
